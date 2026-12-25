@@ -25,7 +25,9 @@ from patcher.utils.file import (
 )
 from patcher.utils.atomic import atomic_replace_posix, apply_patches_to_data
 from patcher.manager.discovery import find_manager_binary
-from patcher.manager.patcher import MANAGER_GATE, get_status, _make_backup
+from patcher.manager.patcher import (
+    MANAGER_GATES, ManagerGateSet, get_status, _make_backup,
+)
 import auto_patch
 
 APP_NAME = "Antigravity"
@@ -174,12 +176,12 @@ def do_patch(path):
         data = bytearray(f.read())
 
     try:
-        kind, off, gate = MANAGER_GATE.resolve(bytes(data))
+        entries = MANAGER_GATES.resolve(bytes(data))
     except LookupError as e:
         err(f"找不到补丁位置：{e}")
         return False
 
-    new_data = apply_patches_to_data(data, [(off, gate)])
+    new_data = apply_patches_to_data(data, ManagerGateSet.pending_edits(entries))
     ensure_macos_writable(path)
     atomic_replace_posix(path, bytes(new_data))
 
@@ -187,7 +189,7 @@ def do_patch(path):
     resign_macos_bundle(path)               # 顺序不能反，否则整包密封失效
 
     after = file_hash(path)
-    ok(f"补丁已开启  ({gate.desc} @ 0x{off:x})")
+    ok(f"补丁已开启  ({ManagerGateSet.describe(entries)})")
     print(f"      before {before[:8]}…  after {after[:8]}…")
     return True
 

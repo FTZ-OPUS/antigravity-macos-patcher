@@ -11,7 +11,9 @@ import time
 import subprocess
 
 from patcher.manager.discovery import find_manager_binary
-from patcher.manager.patcher import MANAGER_GATE, get_status, _make_backup
+from patcher.manager.patcher import (
+    MANAGER_GATES, ManagerGateSet, get_status, _make_backup,
+)
 from patcher.utils.atomic import atomic_replace_posix, apply_patches_to_data
 from patcher.utils.file import (
     file_size, format_bytes,
@@ -188,10 +190,10 @@ def apply_patch(path):
         _make_backup(path)
         with open(path, "rb") as f:
             data = bytearray(f.read())
-        kind, off, gate = MANAGER_GATE.resolve(bytes(data))
-        new_data = apply_patches_to_data(data, [(off, gate)])
+        entries = MANAGER_GATES.resolve(bytes(data))
+        new_data = apply_patches_to_data(data, ManagerGateSet.pending_edits(entries))
         _write_bytes(path, bytes(new_data))
-        return True, f"{gate.desc} @ 0x{off:x}"
+        return True, ManagerGateSet.describe(entries)
     except LookupError as e:
         return False, f"找不到补丁位置：{e}"
     except PermissionError as e:
