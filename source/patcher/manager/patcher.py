@@ -4,6 +4,7 @@ import sys
 import errno
 import mmap
 import shutil
+import struct
 import contextlib
 import filecmp
 from packaging.version import Version
@@ -43,6 +44,14 @@ class VersionStatus(Enum):
     PARSE_ERROR = "parse_error"
 
 
+class GateNotFound(LookupError):
+    """The gate signature is absent from this binary (older/newer build)."""
+
+
+class GateAmbiguous(LookupError):
+    """The gate signature matched more than once — refuse to guess."""
+
+
 class Gate:
     def __init__(self, sig, patched, fix, offset=0, desc=""):
         self.sig = re.compile(sig, re.S)
@@ -57,9 +66,9 @@ class Gate:
             return ("patched", m.start() + self.offset)
         m = self.sig.search(data)
         if not m:
-            raise LookupError("gate signature not found (unsupported version?)")
+            raise GateNotFound("gate signature not found (unsupported version?)")
         if self.sig.search(data, m.end()):
-            raise LookupError("gate signature is not unique — refusing to guess")
+            raise GateAmbiguous("gate signature is not unique — refusing to guess")
         return ("unpatched", m.start() + self.offset)
 
     def resolve(self, data):
@@ -103,20 +112,178 @@ MANAGER_GATE_X64 = Gate(
 )
 
 # arm64: force hasValidAuth and remove the token-attachment branch.
-#   ldrb w3,[x0,#8] ; tbz w3,#0,skip  ->  mov w3,#1 ; strb w3,[x0,#8]
-# The branch displacement spans the low byte, so accept every encoding that keeps
-# Rt=w3. Builds use either one or two setup instructions before the token stp.
-_ARM64_TBZ_W3_BIT0 = rb"[\x03\x23\x43\x63\x83\xa3\xc3\xe3]..\x36"
-_ARM64_TOKEN_SETUP = rb"(?:....){1,2}\x03\x10\x06\xa9"
-MANAGER_GATE_ARM64 = Gate(
-    rb"\x03\x20\x40\x39" + _ARM64_TBZ_W3_BIT0 + _ARM64_TOKEN_SETUP,
-    rb"\x23\x00\x80\x52\x03\x20\x00\x39" + _ARM64_TOKEN_SETUP,
-    b"\x23\x00\x80\x52\x03\x20\x00\x39",
+#   ldrb wF,[xB,#8] ; tbz wF,#0,skip ; ldp/ldr [sp,#imm] ; stp/str [xB,#0x60]
+#   -> mov wF,#1 ; strb wF,[xB,#8] ; <token attach unchanged>
+# Register allocation changed across builds (2.43.x uses w4/x3 instead of
+# w3/x0), so decode the instructions instead of hard-coding registers.
+# Arm64 instruction masks adapted from QNIX-Dev/eligibility-antigravity-patcher
+# (MIT) — see manager.py `_scan_validator_arm64_code`.
+
+
+class FixedEdit:
+    """Concrete fix produced by a scanner (bytes to write at the match offset)."""
+
+    def __init__(self, fix, desc, offset=0):
+        self.fix = fix
+        self.desc = desc
+        self.offset = offset
+
+
+class Arm64ValidatorGate:
+    """Register-agnostic arm64 matcher for PersonalAuthValidator.Validate."""
+
+    # Patched form: mov wF,#1 ; strb wF,[xB,#8].  Original: ldrb wF,[xB,#8].
+    _PREFILTER = re.compile(
+        rb"(?=([\x20-\x3f]\x00\x80\x52.[\x20-\x23]\x00\x39|.[\x20-\x23]\x40\x39))"
+    )
+
+    def __init__(self, desc="hasValidAuth=true (arm64)"):
+        self.desc = desc
+        self.offset = 0
+        self.fix = b""
+
+    @staticmethod
+    def _sign_extend(value, bits):
+        return value - (1 << bits) if value & (1 << (bits - 1)) else value
+
+    @staticmethod
+    def _token_attach(ins2, ins3, base_reg):
+        """Match the auth-token copy into [xB,#0x60] after the flag check."""
+        if (ins2 & 0xFFC003E0) == 0xA94003E0:  # ldp xT1,xT2,[sp,#imm]
+            t1 = ins2 & 31
+            t2 = (ins2 >> 10) & 31
+            return (
+                t1 != 31 and t2 != 31
+                and ins3 == (0xA9060000 | (t2 << 10) | (base_reg << 5) | t1)
+            )
+        if (ins2 & 0xFFC003E0) == 0xF94003E0:  # ldr xT1,[sp,#imm]
+            t1 = ins2 & 31
+            return t1 != 31 and ins3 == (0xF9003000 | (base_reg << 5) | t1)
+        return False
+
+    def resolve(self, data):
+        unpatched = []
+        patched = []
+        limit = len(data)
+        for m in self._PREFILTER.finditer(data):
+            pos = m.start()
+            if pos + 16 > limit:
+                continue
+            ins0, ins1, ins2, ins3 = struct.unpack_from("<IIII", data, pos)
+
+            # already patched: mov wF,#1 ; strb wF,[xB,#8] ; <token attach>
+            if (ins0 & 0xFFFFFFE0) == 0x52800020 and (ins1 & 0xFFFFFC00) == 0x39002000:
+                flag_reg = ins0 & 31
+                base_reg = (ins1 >> 5) & 31
+                if (
+                    base_reg == 31 or flag_reg == 31
+                    or (ins1 & 31) != flag_reg
+                    or not self._token_attach(ins2, ins3, base_reg)
+                ):
+                    continue
+                patched.append(pos)
+                continue
+
+            # original: ldrb wF,[xB,#8] ; tbz wF,#0,skip ; <token attach>
+            if (ins0 & 0xFFFFFC00) != 0x39402000:
+                continue
+            flag_reg = ins0 & 31
+            base_reg = (ins0 >> 5) & 31
+            if base_reg == 31 or flag_reg == 31:
+                continue
+            if (ins1 & 0xFFF8001F) != (0x36000000 | flag_reg):
+                continue
+            skip = pos + 4 + self._sign_extend((ins1 >> 5) & 0x3FFF, 14) * 4
+            if not (pos + 16 <= skip < limit):
+                continue
+            if not self._token_attach(ins2, ins3, base_reg):
+                continue
+            fix = struct.pack(
+                "<II",
+                0x52800020 | flag_reg,               # mov wF, #1
+                0x39002000 | (base_reg << 5) | flag_reg,  # strb wF, [xB, #8]
+            )
+            unpatched.append((pos, fix))
+
+        if patched and unpatched:
+            raise GateAmbiguous("both patched and unpatched arm64 hasValidAuth gates found")
+        if patched:
+            if len(patched) > 1:
+                raise GateAmbiguous("arm64 hasValidAuth gate is not unique — refusing to guess")
+            return ("patched", patched[0], FixedEdit(b"", self.desc))
+        if unpatched:
+            if len(unpatched) > 1:
+                raise GateAmbiguous("arm64 hasValidAuth gate is not unique — refusing to guess")
+            off, fix = unpatched[0]
+            return ("unpatched", off, FixedEdit(fix, self.desc))
+        raise GateNotFound("arm64 hasValidAuth gate signature not found (unsupported version?)")
+
+
+MANAGER_GATE_X64 = Gate(
+    rb"\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60",
+    rb"\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60",
+    b"\xc6\x40\x08\x01\x90\x90",
     offset=0,
-    desc="hasValidAuth=true (arm64)",
+    desc="hasValidAuth=true (x64)",
 )
 
+MANAGER_GATE_ARM64 = Arm64ValidatorGate()
+
+# Antigravity 2.40+ runs a "unified login" flow that rejects unsupported
+# regions before PersonalAuthValidator.Validate is reached, so the
+# hasValidAuth gate alone is not enough: authclient.unifiedLoginEnabled must
+# return false. Antigravity 2.43.1 arm64 only; the gate is optional so builds
+# without this signature (older versions / other arch) still patch as before.
+# Original entry: Go stack-check prologue; patched: mov w0,#0 ; ret.
+UNIFIED_LOGIN_GATE_ARM64 = Gate(
+    rb"\x90\x0b\x40\xf9\xff\x63\x30\xeb\x89\x05\x00\x54\xfe\x0f\x1e\xf8"
+    rb"\xfd\x83\x1f\xf8\xfd\x23\x00\xd1\xe0\xa3\x00\x39\x60\x13\x01\xb0",
+    rb"\x00\x00\x80\x52\xc0\x03\x5f\xd6\x89\x05\x00\x54\xfe\x0f\x1e\xf8"
+    rb"\xfd\x83\x1f\xf8\xfd\x23\x00\xd1\xe0\xa3\x00\x39\x60\x13\x01\xb0",
+    b"\x00\x00\x80\x52\xc0\x03\x5f\xd6",
+    offset=0,
+    desc="unifiedLoginEnabled=false (arm64, 2.43.1)",
+)
+UNIFIED_LOGIN_GATE = MultiGate(UNIFIED_LOGIN_GATE_ARM64, desc="unifiedLoginEnabled=false")
+
 MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
+
+
+class ManagerGateSet:
+    """All gates that together make up the desktop Manager patch.
+
+    `hasValidAuth` is required; `unifiedLoginEnabled` is optional and only
+    present on Antigravity 2.40+ builds.
+    """
+
+    def __init__(self, required, optional=()):
+        self.required = required
+        self.optional = tuple(optional)
+
+    def resolve(self, data):
+        """Return [(state, offset, gate)] for every applicable gate."""
+        entries = [self.required.resolve(data)]
+        for gate in self.optional:
+            try:
+                entries.append(gate.resolve(data))
+            except GateNotFound:
+                continue
+        return entries
+
+    @staticmethod
+    def state(entries):
+        return "patched" if all(s == "patched" for s, _, _ in entries) else "unpatched"
+
+    @staticmethod
+    def pending_edits(entries):
+        return [(off, g) for s, off, g in entries if s == "unpatched"]
+
+    @staticmethod
+    def describe(entries):
+        return "; ".join(f"{g.desc} @ 0x{off:x}" for _, off, g in entries)
+
+
+MANAGER_GATES = ManagerGateSet(MANAGER_GATE, optional=(UNIFIED_LOGIN_GATE,))
 
 
 from patcher.manager.discovery import find_asar_relative_to_manager, read_package_json_from_asar
@@ -191,10 +358,10 @@ def get_status(path):
     try:
         with _mapped(path) as d:
             try:
-                state, off, g = MANAGER_GATE.resolve(d)
-                return (state, g)
+                entries = MANAGER_GATES.resolve(d)
             except LookupError:
                 return ("unknown", None)
+            return (ManagerGateSet.state(entries), entries[0][2])
     except OSError:
         return ("unknown", None)
 
@@ -283,22 +450,24 @@ def do_patch_manager(path):
             err("File is locked — close the app first.")
             return
 
-        matched_gate = None
+        entries = None
         try:
             with _mapped(path) as d:
                 try:
-                    kind, off, matched_gate = MANAGER_GATE.resolve(d)
+                    entries = MANAGER_GATES.resolve(d)
                 except LookupError as e:
                     err(f"{e}")
                     handle_patch_failure()
                     return
-                if kind == "patched":
+                if ManagerGateSet.state(entries) == "patched":
                     hint("Antigravity Manager already patched.")
                     if not confirm_with_captcha("Apply patch anyway?"):
                         return
         except OSError as e:
             err(f"Read error: {e}")
             return
+
+        pending = ManagerGateSet.pending_edits(entries)
 
         try:
             _make_backup(path)
@@ -321,7 +490,7 @@ def do_patch_manager(path):
                     bdata = bytearray(f.read())
 
                     # Валидация (offset, границы, размер) и применение патча
-                    bdata = apply_patches_to_data(bdata, [(off, matched_gate)])
+                    bdata = apply_patches_to_data(bdata, pending)
 
                     f.seek(0)
                     f.write(bdata)
@@ -333,7 +502,7 @@ def do_patch_manager(path):
                     bdata = bytearray(f.read())
 
                 # Валидация (offset, границы, размер) и применение патча
-                bdata = apply_patches_to_data(bdata, [(off, matched_gate)])
+                bdata = apply_patches_to_data(bdata, pending)
 
                 # Атомарная замена с безопасным временным файлом
                 # (на macOS каталог .app может нести uchg — снимаем перед mkstemp)
@@ -387,11 +556,12 @@ def do_patch_manager(path):
     resign_macos_bundle(path)
 
     print()
-    step("Patch manager binary", True, matched_gate.desc)
+    gate_desc = ManagerGateSet.describe(entries)
+    step("Patch manager binary", True, gate_desc)
     print()
     panel_rows = [
         ("Target", os.path.basename(path)),
-        ("Gate", f"{matched_gate.desc} @ 0x{off:x}"),
+        ("Gate", gate_desc),
     ]
     if hash_before and hash_after:
         panel_rows.append(("Before", f"{hash_before[:8]}...{hash_before[56:]}"))

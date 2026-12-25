@@ -98,7 +98,16 @@ xattr -dr com.apple.quarantine "/Applications/反重力补丁.app"
 | 目标 | 被修改的文件 | 作用 |
 |---|---|---|
 | **Antigravity IDE** | `…/Antigravity IDE.app/Contents/Resources/app/out/main.js` | 绕过 `isGoogleInternal` 地区判定 |
-| **Antigravity 2.0 桌面版** | `…/Antigravity.app/Contents/Resources/bin/language_server` | 强制 `hasValidAuth = true` |
+| **Antigravity 2.0 桌面版** | `…/Antigravity.app/Contents/Resources/bin/language_server` | 强制 `hasValidAuth = true`；2.40+ 同时关闭 `unifiedLoginEnabled` |
+
+### Antigravity 2.43.1（macOS arm64）适配
+
+Antigravity 2.40+ 的登录流程新增了 `authclient.unifiedLoginEnabled`（unified login），会在 `PersonalAuthValidator.Validate` 之前就拒绝不支持地区的账号，因此只改 `hasValidAuth` 不够。现在桌面版补丁会同时处理两个门控：
+
+- **`hasValidAuth = true`**：arm64 改为寄存器无关的指令扫描（不再写死 `w3/x0`，兼容 2.43.1 的 `w4/x3` 及旧版构建）
+- **`unifiedLoginEnabled = false`**：把函数入口改为直接返回 `false`（可选门控；旧版本/其他架构没有该签名时自动跳过）
+
+已实测 **Antigravity 2.43.1 macOS arm64**：两个门控均命中，补丁后 `codesign --verify --deep --strict` 通过、应用可正常启动。Windows / Intel x64 的 2.43.1 签名暂未包含，仍按原有 x64 规则匹配。
 | **Antigravity CLI** | `agy` / `agy.exe` | 去掉「Eligibility Check」屏与 `Account ineligible` |
 | **VS Code 扩展** | `google.google-antigravity-*/extension.js` + `~/.gemini/bin/antigravity` | 阻止重新下载覆盖 + 关闭 release 频道变更检查 |
 
