@@ -167,6 +167,8 @@ class App:
         self.reopen_target = ""
         self.path = ""
         self._target = (target or "").strip()   # 记住用户/测试指定的目标，刷新时不要重新猜
+        self._state_key = None      # (路径, 大小, mtime)：文件没变就不重复扫描 256 MB 二进制
+        self._state = None
         self.q = queue.Queue()      # 后台线程 → 主线程 的结果队列（Tk 不允许跨线程直接改界面）
 
         root.title("反重力补丁")
@@ -254,9 +256,14 @@ class App:
         elif state == "unpatched":
             self.dot.itemconfigure(self.dot_id, fill=SUB)
             self.state_label.configure(text="原版（未打补丁）", fg=TEXT)
-        else:
+        elif state == "missing":
             self.dot.itemconfigure(self.dot_id, fill=RED)
             self.state_label.configure(text="未找到 Antigravity", fg=RED)
+        else:
+            # 文件明明找到了，只是二进制签名不认识（版本过新等）。
+            # 不能再说"未找到"——那会把"版本不支持"误报成"没安装"。
+            self.dot.itemconfigure(self.dot_id, fill=RED)
+            self.state_label.configure(text="已找到，但版本不支持", fg=RED)
 
     def set_result(self, text, color, detail=""):
         self.result.configure(text=text, fg=color)
@@ -307,13 +314,30 @@ class App:
             return
         self.bundle = ops.app_bundle(path)
         self.reopen_target = self.bundle or ops.app_exe(path)
-        st = ops.state_of(path)
+        try:
+            st_meta = os.stat(path)
+            state_key = (path, st_meta.st_size, st_meta.st_mtime_ns)
+        except OSError:
+            state_key = None
+        if state_key is not None and state_key == self._state_key:
+            st = self._state
+        else:
+            st = ops.state_of(path)
+            self._state_key = state_key
+            self._state = st
         self.set_state(st)
         # 两个按钮始终可点（已经是该状态时点了也会给出"关闭成功/开启成功"确认）
         self.btn_on.set_enabled(not self.busy)
         self.btn_off.set_enabled(not self.busy)
         if initial:
-            self.set_result("", SUB, "")
+            if st == "unknown":
+                self.set_result(
+                    "", SUB,
+                    "已找到 Antigravity，但当前版本的二进制签名无法识别（可能版本过新）。"
+                    "请更新补丁工具；点开启失败时这里会给出具体原因。",
+                )
+            else:
+                self.set_result("", SUB, "")
 
     # ---------- 动作 ----------
     def do_enable(self):
